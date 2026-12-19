@@ -1,0 +1,218 @@
+//@version=6
+// Smart Session Breakout v6 — opening-range breakout with a non-repainting
+// higher-timeframe EMA trend filter, ATR risk management and JSON webhook alerts.
+// Demo build for Zelfinberg Studios. Educational sample, not financial advice.
+strategy("Smart Session Breakout v6", shorttitle = "SSB v6", overlay = true,
+     initial_capital = 10000, default_qty_type = strategy.fixed, default_qty_value = 1,
+     commission_type = strategy.commission.percent, commission_value = 0.02,
+     slippage = 1, pyramiding = 0, process_orders_on_close = false)
+
+// ───────────────────────── Inputs ─────────────────────────
+grpSession = "Session / Opening range"
+sessTz       = input.string("America/New_York", "Session timezone", group = grpSession)
+orSession    = input.session("0930-1000", "Opening range window", group = grpSession)
+tradeSession = input.session("1000-1530", "Entry window (after range)", group = grpSession)
+flatSession  = input.session("1550-1600", "Flatten window (optional)", group = grpSession)
+useFlat      = input.bool(true, "Close all positions in flatten window", group = grpSession)
+
+grpTrend = "Higher-timeframe trend filter (non-repainting)"
+useTrend = input.bool(true, "Use HTF EMA trend filter", group = grpTrend)
+htf      = input.timeframe("60", "Higher timeframe", group = grpTrend)
+emaLen   = input.int(50, "HTF EMA length", minval = 1, group = grpTrend)
+
+grpRisk = "Risk management"
+atrLen     = input.int(14, "ATR length", minval = 1, group = grpRisk)
+slMult     = input.float(1.5, "Stop-loss (x ATR)", minval = 0.1, step = 0.1, group = grpRisk)
+tpMult     = input.float(3.0, "Take-profit (x ATR)", minval = 0.1, step = 0.1, group = grpRisk)
+useTrail   = input.bool(true, "Use ATR trailing stop", group = grpRisk)
+trailStart = input.float(1.5, "Trailing activates after (x ATR profit)", minval = 0.1, step = 0.1, group = grpRisk)
+trailMult  = input.float(1.0, "Trailing distance (x ATR)", minval = 0.1, step = 0.1, group = grpRisk)
+riskPct    = input.float(1.0, "Risk per trade (% of equity)", minval = 0.01, maxval = 100, step = 0.1, group = grpRisk)
+allowShort = input.bool(true, "Allow short trades", group = grpRisk)
+onePerSide = input.bool(true, "Max one long + one short per session", group = grpRisk)
+
+grpAlert = "Webhook alerts"
+sendAlerts   = input.bool(true, "Send JSON alert() webhooks", group = grpAlert)
+alertSecret  = input.string("CHANGE_ME", "Shared secret (must match receiver)", group = grpAlert)
+alertOnClose = input.bool(true, "Only alert on confirmed bar close", group = grpAlert)
+
+// ───────────────────────── Session / opening range ─────────────────────────
+inOR    = not na(time(timeframe.period, orSession, sessTz))
+inTrade = not na(time(timeframe.period, tradeSession, sessTz))
+inFlat  = not na(time(timeframe.period, flatSession, sessTz))
+newDay  = ta.change(time("D", sessTz)) != 0
+
+var float orHigh = na
+var float orLow  = na
+var bool  orDone = false
+var bool  tookLong  = false
+var bool  tookShort = false
+
+if newDay
+    orHigh := na
+    orLow := na
+    orDone := false
+    tookLong := false
+    tookShort := false
+
+if inOR
+    orHigh := na(orHigh) ? high : math.max(orHigh, high)
+    orLow  := na(orLow) ? low : math.min(orLow, low)
+else if not na(orHigh)
+    orDone := true
+
+// ───────────────────────── HTF trend (confirmed bar, no lookahead) ─────────────────────────
+// [1] + lookahead_off reads the LAST CLOSED higher-timeframe bar, so the value
+// never changes after the fact on historical or realtime bars.
+[htfClose, htfEma] = request.security(syminfo.tickerid, htf, [close[1], ta.ema(close, emaLen)[1]], lookahead = barmerge.lookahead_off)
+trendUp   = not useTrend or htfClose > htfEma
+trendDown = not useTrend or htfClose < htfEma
+
+atr = ta.atr(atrLen)
+
+// ───────────────────────── Signals ─────────────────────────
+crossUp   = not na(orHigh) and ta.crossover(close, orHigh)
+crossDown = not na(orLow) and ta.crossunder(close, orLow)
+flat      = strategy.position_size == 0
+barOk     = not alertOnClose or barstate.isconfirmed
+
+longSignal  = orDone and inTrade and flat and crossUp and trendUp and (not onePerSide or not tookLong) and barOk
+shortSignal = orDone and inTrade and flat and crossDown and trendDown and allowShort and (not onePerSide or not tookShort) and barOk
+
+// ───────────────────────── Helpers ─────────────────────────
+tickRound(float p) =>
+    math.round_to_mintick(p)
+
+qtyForRisk(float stopDist) =>
+    float riskCash = strategy.equity * riskPct / 100.0
+    float perUnit  = stopDist * syminfo.pointvalue
+    perUnit > 0 ? math.max(math.floor(riskCash / perUnit * 1000) / 1000, 0.0) : 0.0
+
+jsonEscape(string s) =>
+    str.replace_all(s, "\"", "'")
+
+fJsonAlert(string action, string sigId, float px, float sl, float tp, float qty) =>
+    "{" +
+     "\"secret\":\"" + jsonEscape(alertSecret) + "\"," +
+     "\"signal_id\":\"" + sigId + "\"," +
+     "\"ticker\":\"" + syminfo.ticker + "\"," +
+     "\"exchange\":\"" + syminfo.prefix + "\"," +
+     "\"timeframe\":\"" + timeframe.period + "\"," +
+     "\"action\":\"" + action + "\"," +
+     "\"price\":" + str.tostring(px, format.mintick) + "," +
+     "\"sl\":" + (na(sl) ? "null" : str.tostring(sl, format.mintick)) + "," +
+     "\"tp\":" + (na(tp) ? "null" : str.tostring(tp, format.mintick)) + "," +
+     "\"qty\":" + str.tostring(qty) + "," +
+     "\"bar_time\":\"" + str.format_time(time, "yyyy-MM-dd'T'HH:mm:ssZ", "UTC") + "\"" +
+     "}"
+
+makeId(string side) =>
+    syminfo.ticker + "-" + timeframe.period + "-" + str.tostring(time) + "-" + side
+
+// ───────────────────────── State for exits / trailing ─────────────────────────
+var float entryPx   = na
+var float stopPx    = na
+var float targetPx  = na
+var float entryQty  = na
+var float trailPx   = na
+var bool  trailOn   = false
+var string posSide  = ""
+
+// ───────────────────────── Entries ─────────────────────────
+if longSignal
+    float dist = atr * slMult
+    float q = qtyForRisk(dist)
+    if q > 0
+        entryPx  := close
+        stopPx   := tickRound(close - dist)
+        targetPx := tickRound(close + atr * tpMult)
+        entryQty := q
+        trailPx  := na
+        trailOn  := false
+        posSide  := "LONG"
+        tookLong := true
+        strategy.entry("Long", strategy.long, qty = q)
+        strategy.exit("Long Exit", from_entry = "Long", stop = stopPx, limit = targetPx)
+        if sendAlerts
+            alert(fJsonAlert("BUY", makeId("BUY"), close, stopPx, targetPx, q), alert.freq_once_per_bar_close)
+
+if shortSignal
+    float dist = atr * slMult
+    float q = qtyForRisk(dist)
+    if q > 0
+        entryPx   := close
+        stopPx    := tickRound(close + dist)
+        targetPx  := tickRound(close - atr * tpMult)
+        entryQty  := q
+        trailPx   := na
+        trailOn   := false
+        posSide   := "SHORT"
+        tookShort := true
+        strategy.entry("Short", strategy.short, qty = q)
+        strategy.exit("Short Exit", from_entry = "Short", stop = stopPx, limit = targetPx)
+        if sendAlerts
+            alert(fJsonAlert("SELL", makeId("SELL"), close, stopPx, targetPx, q), alert.freq_once_per_bar_close)
+
+// ───────────────────────── ATR trailing stop ─────────────────────────
+if useTrail and strategy.position_size > 0
+    if not trailOn and high >= entryPx + atr * trailStart
+        trailOn := true
+    if trailOn
+        float candidate = tickRound(close - atr * trailMult)
+        trailPx := na(trailPx) ? candidate : math.max(trailPx, candidate)
+        trailPx := math.max(trailPx, stopPx)
+        strategy.exit("Long Exit", from_entry = "Long", stop = trailPx, limit = targetPx)
+
+if useTrail and strategy.position_size < 0
+    if not trailOn and low <= entryPx - atr * trailStart
+        trailOn := true
+    if trailOn
+        float candidate = tickRound(close + atr * trailMult)
+        trailPx := na(trailPx) ? candidate : math.min(trailPx, candidate)
+        trailPx := math.min(trailPx, stopPx)
+        strategy.exit("Short Exit", from_entry = "Short", stop = trailPx, limit = targetPx)
+
+// ───────────────────────── Session flatten ─────────────────────────
+if useFlat and inFlat and strategy.position_size != 0 and barstate.isconfirmed
+    strategy.close_all(comment = "Session end")
+
+// ───────────────────────── Exit alerts (SL / TP / trail / flatten) ─────────────────────────
+justClosed = strategy.position_size == 0 and strategy.position_size[1] != 0
+if sendAlerts and justClosed and barstate.isconfirmed
+    string exitSide = strategy.position_size[1] > 0 ? "EXIT_LONG" : "EXIT_SHORT"
+    alert(fJsonAlert(exitSide, makeId(exitSide), close, na, na, math.abs(strategy.position_size[1])), alert.freq_once_per_bar_close)
+
+if strategy.position_size == 0 and not longSignal and not shortSignal
+    posSide := ""
+
+// ───────────────────────── Plots ─────────────────────────
+plot(orDone or inOR ? orHigh : na, "Opening range high", color = color.new(color.teal, 0), linewidth = 2, style = plot.style_linebr)
+plot(orDone or inOR ? orLow : na, "Opening range low", color = color.new(color.orange, 0), linewidth = 2, style = plot.style_linebr)
+plot(useTrend ? htfEma : na, "HTF EMA (confirmed)", color = color.new(color.purple, 0), linewidth = 1)
+plot(strategy.position_size != 0 ? (trailOn ? trailPx : stopPx) : na, "Active stop", color = color.red, style = plot.style_linebr)
+plot(strategy.position_size != 0 ? targetPx : na, "Take profit", color = color.green, style = plot.style_linebr)
+plotshape(longSignal, "Long signal", shape.triangleup, location.belowbar, color.teal, size = size.small)
+plotshape(shortSignal, "Short signal", shape.triangledown, location.abovebar, color.orange, size = size.small)
+bgcolor(inOR ? color.new(color.blue, 90) : na, title = "Opening range window")
+
+// ───────────────────────── Dashboard ─────────────────────────
+var table dash = table.new(position.top_right, 2, 6, border_width = 1, frame_width = 1,
+     bgcolor = color.new(color.black, 20), frame_color = color.gray, border_color = color.new(color.gray, 60))
+
+fRow(int row, string label, string value, color valueColor) =>
+    table.cell(dash, 0, row, label, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(dash, 1, row, value, text_color = valueColor, text_size = size.small, text_halign = text.align_right)
+
+if barstate.islast
+    int closed = strategy.closedtrades
+    float winRate = closed > 0 ? strategy.wintrades * 100.0 / closed : na
+    string trendTxt = not useTrend ? "Filter off" : trendUp ? "UP" : trendDown ? "DOWN" : "FLAT"
+    color trendCol = not useTrend ? color.gray : trendUp ? color.lime : trendDown ? color.red : color.gray
+    float openPnl = strategy.openprofit
+    string status = strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : orDone ? "Watching" : inOR ? "Building range" : "Waiting"
+    fRow(0, "SSB v6", status, color.white)
+    fRow(1, "Trend (HTF " + htf + ")", trendTxt, trendCol)
+    fRow(2, "ATR " + str.tostring(atrLen), str.tostring(atr, format.mintick), color.white)
+    fRow(3, "Risk %", str.tostring(riskPct, "#.##") + "%", color.white)
+    fRow(4, "Open P&L", str.tostring(openPnl, "#,##0.00"), openPnl > 0 ? color.lime : openPnl < 0 ? color.red : color.silver)
+    fRow(5, "Win Rate (" + str.tostring(closed) + ")", na(winRate) ? "—" : str.tostring(winRate, "#.#") + "%", color.white)
